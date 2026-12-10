@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""按品种 + 起止时间做 Kronos 预测，结果落盘。
+
+只做一件事：给定品种和时间区间，对该区间内每 N 根 bar 取一个预测起点，
+调用 kronos 服务预测未来 pred_len 根，把结果写成 parquet（长表）+ manifest。
+
+不做评估（见 evaluate_runner.py），不读全量 77 个 CSV（一次只碰一个品种）。
+
+示例
+----
+# 单点预测：只对区间最后一根预测
+python predict_runner.py --contract zn --start "2026-11-20 09:00" \\
+    --end "2026-11-26 23:00" --max-origins 1
+
+# 滚动预测：区间内每 60 根取一个起点，最多 50 个
+python predict_runner.py --contract zn --start "2026-11-20 09:00" \\
+    --end "2026-11-26 23:00" --stride 60 --max-origins 50
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from kronos_kit.client import MAX_LOOKBACK, PRICE_COLS, KronosAPIError, KronosClient
+from kronos_kit.data import load_bars, resolve_contract, to_shanghai_ts
+
+DEFAULT_OUT_DIR = "/data/work/kronos/kronos_results"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Kronos 按品种/时间区间预测并落盘"
+    )
+    p.add_argument("--contract", required=True, help="品种代码，如 zn / SHFE_ZN / SHFE.ZN")
+    p.add_argument("--start", default=None, help="起始时间（含），如 '2026-11-20 09:00'")
+    p.add_argument("--end", default=None, help="结束时间（含）；省略=数据最后一根")
+    p.add_argument("--lookback", type=int, default=512, help=f"历史窗口，上限 {MAX_LOOKBACK}")
+    p.add_argument("--pred-len", type=int, default=5, help="预测未来多少根")
+    p.add_argument("--stride", type=int, default=1, help="每 N 根 bar 取一个预测起点")
+    p.add_argument("--max-origins", type=int, default=0, help="最多取多少个起点；0=不限")
+    p.add_argument("--source", default="csv", choices=["csv", "pkl"], help="行情来源")
+    p.add_argument("--api-url", default="http://127.0.0.1:18000", help="宿主侧 18000；容器内直连 8000")
+    p.add_argument("--api-timeout", type=int, default=300)
+    p.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
+    p.add_argument("--tag", default="", help="输出文件名附加标记")
+    p.add_argument("--dry-run", action="store_true", help="只打印计划，不调用模型")
+    return p
+
+
+def select_origins(
+    eob: pd.Series,
+    start_ts: pd.Timestamp | None,
+    lookback: int,
+    pred_len: int,
+    stride: int,
+    max_origins: int,
+) -> list[int]:
+    """返回可用作预测起点的行号（history=前 lookback 根，target=后 pred_len 根）。"""
+    n = len(eob)
+    low = lookback
+    high = n - pred_len  # 含
+
+    if high < low:
+        return []
+
+    candidates = list(range(low, high + 1, max(1, stride)))
+
+    if start_ts is not None:
+        positions = eob.searchsorted(start_ts, side="left")
+        # origin 行号 i 对应的历史末根是 i-1，要求它不早于 start
+        candidates = [i for i in candidates if (i - 1) >= positions]
+
+    if max_origins and len(candidates) > max_origins:
+        idx = np.linspace(0, len(candidates) - 1, max_origins)
+        candidates = [candidates[int(round(i))] for i in idx]
+
+    # 去重保序
+    return list(dict.fromkeys(candidates))
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+
+    if args.lookback > MAX_LOOKBACK:
+        raise SystemExit(
+            f"lookback={args.lookback} 超过 Kronos-base 训练上下文 {MAX_LOOKBACK}"
+        )
+    if args.pred_len <= 0 or args.stride <= 0:
+        raise SystemExit("pred-len / stride 必须为正")
+
+    meta = resolve_contract(args.contract)
+    print(f"合约: {meta['contract']}  品种代码: {meta['code']}")
+    print(f"数据文件: {meta['path'].name} (source={args.source})")
+
+    end_ts = to_shanghai_ts(args.end) if args.end else None
+    start_ts = to_shanghai_ts(args.start) if args.start else None
+
+    bars = load_bars(args.contract, end=end_ts, source=args.source)
+    print(f"已载入 bar 数: {len(bars):,}  {bars.index[0]} → {bars.index[-1]}")
+
+    origins = select_origins(
+        bars.index.to_series().reset_index(drop=True),
+        start_ts,
+        args.lookback,
+        args.pred_len,
+        args.stride,
+        args.max_origins,
+    )
+
+    if not origins:
+        raise SystemExit("区间内没有可用的预测起点（历史长度或数据不足）")
+
+    print(
+        f"预测起点数: {len(origins)}  "
+        f"首个: {bars.index[origins[0]]}  末个: {bars.index[origins[-1]]}"
+    )
+    print(
+        f"预计调用 {len(origins)} 次；模型 lookback={args.lookback} "
+        f"pred_len={args.pred_len}"
+    )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.dry_run:
+        print("[dry-run] 不调用模型，退出")
+        return 0
+
+    client = KronosClient(api_url=args.api_url, timeout=args.api_timeout)
+    info = client.check(args.lookback)
+    print(
+        f"服务: {info.get('model')} device={info.get('device')} "
+        f"max_context={info.get('max_context')}"
+    )
+
+    rows: list[dict] = []
+    failures = 0
+
+    for order, origin in enumerate(origins, 1):
+        history = bars.iloc[origin - args.lookback : origin]
+        target_eob = bars.index[origin : origin + args.pred_len]
+        base_close = float(history["close"].iloc[-1])
+
+        try:
+            pred = client.predict(
+                history,
+                pred_len=args.pred_len,
+                lookback=args.lookback,
+                future_timestamps=target_eob,
+            )
+        except KronosAPIError as exc:
+            failures += 1
+            print(f"  [{order}/{len(origins)}] 失败 @ {bars.index[origin - 1]}: {exc}")
+            if failures >= 5 and failures >= 0.2 * order:
+                raise SystemExit("失败率过高，中止")
+            continue
+
+        origin_eob = bars.index[origin - 1]
+
+        for h in range(args.pred_len):
+            target = target_eob[h]
+            row = {
+                "contract": meta["contract"],
+                "product": meta["code"],
+                "origin_eob": origin_eob,
+                "horizon": h + 1,
+                "target_eob": target,
+                "base_close": base_close,
+            }
+            for col in PRICE_COLS:
+                row[f"pred_{col}"] = float(pred[col].iloc[h])
+            rows.append(row)
+
+        if order % 20 == 0 or order == len(origins):
+            print(
+                f"  [{order}/{len(origins)}] {origin_eob} "
+                f"base={base_close:.2f} pred_close_1={pred['close'].iloc[0]:.2f}",
+                flush=True,
+            )
+
+    if not rows:
+        raise SystemExit("没有任何预测结果")
+
+    result = pd.DataFrame(rows)
+
+    start_label = bars.index[origins[0]]
+    end_label = bars.index[origins[-1]]
+    stamp = (
+        f"{meta['code']}_{start_label:%Y%m%d%H%M}_{end_label:%Y%m%d%H%M}"
+        f"_L{args.lookback}_P{args.pred_len}_S{args.stride}"
+    )
+    if args.tag:
+        stamp = f"{stamp}_{args.tag}"
+
+    parquet_path = out_dir / f"{stamp}.parquet"
+    result.to_parquet(parquet_path, index=False)
+
+    manifest = {
+        "contract": meta["contract"],
+        "product": meta["code"],
+        "requested_start": args.start,
+        "requested_end": args.end,
+        "actual_first_origin": str(start_label),
+        "actual_last_origin": str(end_label),
+        "data_first_bar": str(bars.index[0]),
+        "data_last_bar": str(bars.index[-1]),
+        "lookback": args.lookback,
+        "pred_len": args.pred_len,
+        "stride": args.stride,
+        "max_origins": args.max_origins,
+        "n_origins": len(origins),
+        "n_rows": len(result),
+        "failures": failures,
+        "data_source": args.source,
+        "model": info.get("model"),
+        "device": info.get("device"),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "prediction_file": parquet_path.name,
+    }
+    manifest_path = out_dir / f"{stamp}.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    print("\n完成")
+    print(f"  预测行数: {len(result):,}  起点数: {len(origins)}  失败: {failures}")
+    print(f"  预测文件: {parquet_path}")
+    print(f"  元信息:   {manifest_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
