@@ -187,9 +187,14 @@ class PredictRequest(BaseModel):
 
 
 class BatchItem(BaseModel):
-    """一个预测窗口。"""
+    """一个预测窗口。两种传法二选一：
+    * history: 逐行 dict 列表（兼容格式）
+    * history_columns: 列式 dict，{eob:[...], open:[...], ...}（快得多）
+    """
 
-    history: list[dict]
+    history: Optional[list[dict]] = None
+
+    history_columns: Optional[dict] = None
 
     # 给出则按真实未来时间戳输出；不给则按 interval 递推
     future_timestamps: Optional[list[str]] = None
@@ -217,7 +222,73 @@ class PredictBatchRequest(BaseModel):
     seed: Optional[int] = Field(default=None)
 
 
-def _history_to_frame(history: list[dict], lookback: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _history_to_frame(history: list[dict], lookback: int) -> pd.DataFrame:
+    """逐行 dict 格式的 history -> DataFrame。"""
+    if len(history) < lookback:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Insufficient history: received {len(history)}, required {lookback}",
+        )
+
+    frame = pd.DataFrame(history)
+
+    required_cols = ["eob"] + PRICE_COLS
+    missing_cols = [c for c in required_cols if c not in frame.columns]
+    if missing_cols:
+        raise HTTPException(status_code=400, detail=f"Missing columns: {missing_cols}")
+
+    frame = frame.tail(lookback).copy()
+    frame["eob"] = pd.to_datetime(frame["eob"], utc=True, errors="coerce").dt.tz_convert("Asia/Shanghai")
+    if frame["eob"].isna().any():
+        raise HTTPException(status_code=400, detail="Invalid history timestamps")
+
+    for col in PRICE_COLS:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if frame[PRICE_COLS].isna().any().any():
+        raise HTTPException(status_code=400, detail="Invalid numeric values in history")
+
+    return frame.sort_values("eob").reset_index(drop=True)
+
+
+def _item_to_frame(item: "BatchItem", lookback: int) -> pd.DataFrame:
+    """根据传入格式（逐行/列式）构造 DataFrame。"""
+    if item.history_columns is not None:
+        return _columns_to_frame(item.history_columns, lookback)
+    if item.history is not None:
+        return _history_to_frame(item.history, lookback)
+    raise HTTPException(
+        status_code=400, detail="Each item needs history or history_columns"
+    )
+
+
+def _columns_to_frame(columns: dict, lookback: int) -> pd.DataFrame:
+    """列式 payload -> DataFrame（直接造，不走逐行）。"""
+    required_cols = ["eob"] + PRICE_COLS
+    missing = [c for c in required_cols if c not in columns]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Missing columns: {missing}")
+
+    lengths = {len(columns[c]) for c in required_cols}
+    if len(lengths) != 1:
+        raise HTTPException(status_code=400, detail=f"Column length mismatch: {sorted(lengths)}")
+
+    if lengths.pop() < lookback:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Insufficient history: received {len(columns['eob'])}, required {lookback}",
+        )
+
+    frame = pd.DataFrame({c: columns[c][-lookback:] for c in required_cols})
+    frame["eob"] = pd.to_datetime(frame["eob"], utc=True, errors="coerce").dt.tz_convert("Asia/Shanghai")
+    if frame["eob"].isna().any():
+        raise HTTPException(status_code=400, detail="Invalid history timestamps")
+
+    for col in PRICE_COLS:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if frame[PRICE_COLS].isna().any().any():
+        raise HTTPException(status_code=400, detail="Invalid numeric values in history")
+
+    return frame.sort_values("eob").reset_index(drop=True)
     """把请求里的 history 转成 (价格 DataFrame, 带 eob 的 DataFrame)。共用校验逻辑。"""
     if len(history) < lookback:
         raise HTTPException(
@@ -560,7 +631,7 @@ def predict_batch(request: PredictBatchRequest):
         df_list, x_list, y_list = [], [], []
 
         for idx, item in enumerate(request.items):
-            history, _ = _history_to_frame(item.history, request.lookback)
+            history = _item_to_frame(item, request.lookback)
 
             if history["eob"].duplicated().any():
                 raise HTTPException(

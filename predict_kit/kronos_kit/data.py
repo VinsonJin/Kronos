@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 DATA_ROOT = Path("/data/work/codeup/FuturesData/em_data/continuous")
@@ -209,3 +210,39 @@ def load_bars(
         )
 
     return df.set_index("eob")
+
+
+class Bars:
+    """向量化行情容器：numpy 价格矩阵 + 预先序列化的时间戳字符串。
+
+    这样每次取窗口只是 numpy 切片，避免 pandas 的 per-origin 开销。
+    """
+
+    __slots__ = ("index", "values", "eob_iso")
+
+    def __init__(self, df: pd.DataFrame):
+        self.index = df.index
+        self.values = df[PRICE_COLS].to_numpy(dtype=np.float64)
+        self.eob_iso = [ts.isoformat() for ts in df.index]
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def window(self, origin: int, lookback: int):
+        """返回 (价格 ndarray[lookback, 6], eob 字符串 list[lookback])。"""
+        return self.values[origin - lookback:origin], self.eob_iso[origin - lookback:origin]
+
+    def future(self, origin: int, pred_len: int) -> list[str]:
+        return self.eob_iso[origin:origin + pred_len]
+
+    def as_columns(self, origin: int, lookback: int) -> dict:
+        """列式 payload（6 个价格数组 + eob 数组），比逐行 dict 快得多。"""
+        block = self.values[origin - lookback:origin]
+        payload = {"eob": self.eob_iso[origin - lookback:origin]}
+        for i, col in enumerate(PRICE_COLS):
+            payload[col] = block[:, i].tolist()
+        return payload
+
+
+def as_bars(df: pd.DataFrame) -> Bars:
+    return Bars(df)

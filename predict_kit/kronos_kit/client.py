@@ -349,10 +349,21 @@ class KronosClient:
         if not result.get("success"):
             raise KronosAPIError(f"服务返回失败: {result}")
 
+        return self._parse_batch(result, len(items), pred_len)
+
+    # ------------------------------------------------------------------
+    # 批量预测（列式快通道）
+    # ------------------------------------------------------------------
+    def _parse_batch(
+        self, result: dict, n_items: int, pred_len: int
+    ) -> list[pd.DataFrame]:
+        if not result.get("success"):
+            raise KronosAPIError(f"服务返回失败: {result}")
+
         results = result.get("results")
-        if not isinstance(results, list) or len(results) != len(items):
+        if not isinstance(results, list) or len(results) != n_items:
             raise KronosAPIError(
-                f"批量返回条数异常: 期望 {len(items)}，实际 "
+                f"批量返回条数异常: 期望 {n_items}，实际 "
                 f"{len(results) if isinstance(results, list) else 'invalid'}"
             )
 
@@ -376,6 +387,84 @@ class KronosClient:
             frames.append(frame.set_index("eob")[PRICE_COLS])
 
         return frames
+
+    def _decoding_fields(
+        self,
+        temperature, top_k, top_p, sample_count, seed
+    ) -> dict:
+        fields = {}
+        if temperature is not None:
+            fields["temperature"] = float(temperature)
+        if top_k is not None:
+            fields["top_k"] = int(top_k)
+        if top_p is not None:
+            fields["top_p"] = float(top_p)
+        if sample_count is not None:
+            fields["sample_count"] = int(sample_count)
+        if seed is not None:
+            fields["seed"] = int(seed)
+        return fields
+
+    def predict_batch_columns(
+        self,
+        columns_list: list[dict],
+        pred_len: int,
+        lookback: int,
+        futures_iso: Optional[list[Sequence]] = None,
+        temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        sample_count: Optional[int] = None,
+        seed: Optional[int] = None,
+    ) -> list[pd.DataFrame]:
+        """列式批量预测：columns_list 每项 = {eob:[...], open:[...], ...}。
+
+        这是主路径：不做逐行 dict / pandas 构造，客户端只做 numpy 切片。
+        """
+        if not columns_list:
+            raise KronosAPIError("columns_list 不能为空")
+
+        items = []
+        for idx, cols in enumerate(columns_list):
+            item = {"history_columns": cols}
+            if futures_iso is not None:
+                stamps = list(futures_iso[idx])
+                if len(stamps) != pred_len:
+                    raise KronosAPIError(
+                        f"第 {idx} 个窗口 future 长度 {len(stamps)} != pred_len {pred_len}"
+                    )
+                item["future_timestamps"] = [
+                    ts if isinstance(ts, str) else str(ts) for ts in stamps
+                ]
+            items.append(item)
+
+        payload = {
+            "items": items,
+            "pred_len": int(pred_len),
+            "interval": 1,
+            "lookback": int(lookback),
+        }
+        payload.update(
+            self._decoding_fields(temperature, top_k, top_p, sample_count, seed)
+        )
+
+        try:
+            resp = requests.post(
+                f"{self.api_url}/predict_batch", json=payload, timeout=self.timeout
+            )
+            resp.raise_for_status()
+            result = resp.json()
+        except requests.Timeout as exc:
+            raise KronosAPIError(
+                f"批量预测超时（{self.timeout}s，batch={len(items)}）"
+            ) from exc
+        except requests.RequestException as exc:
+            detail = ""
+            if getattr(exc, "response", None) is not None:
+                detail = f"; body={exc.response.text[:500]}"
+            raise KronosAPIError(f"批量预测请求失败: {exc}{detail}") from exc
+
+        return self._parse_batch(result, len(items), pred_len)
 
     def max_batch(self) -> int:
         """服务端允许的单次批量上限。"""

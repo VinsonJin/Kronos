@@ -31,7 +31,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from kronos_kit.client import MAX_LOOKBACK, PRICE_COLS, KronosAPIError, KronosClient
-from kronos_kit.data import load_bars, resolve_contract, to_shanghai_ts
+from kronos_kit.data import as_bars, load_bars, resolve_contract, to_shanghai_ts
 from kronos_kit.sessions import (
     SESSION_TITLES,
     describe_sessions,
@@ -140,6 +140,10 @@ def main() -> int:
 
     bars = load_bars(args.contract, end=end_ts, source=args.source)
     print(f"已载入 bar 数: {len(bars):,}  {bars.index[0]} → {bars.index[-1]}")
+
+    vector = as_bars(bars)          # numpy 价格矩阵 + 预序列化时间戳
+    bar_values = vector.values
+    eob_iso = vector.eob_iso
 
     origins = select_origins(
         bars.index.to_series().reset_index(drop=True),
@@ -250,7 +254,7 @@ def main() -> int:
     print(f"本轮到跑起点数: {len(todo)}")
 
     part_idx = len(parts)
-    buffer: list[dict] = []
+    buffer: list[pd.DataFrame] = []
     failures = 0
     done = 0
 
@@ -259,37 +263,67 @@ def main() -> int:
         if not buffer:
             return
         part_path = out_dir / f"{stamp}.part{part_idx:04d}.parquet"
-        pd.DataFrame(buffer).to_parquet(part_path, index=False)
-        print(f"  已落盘 {part_path.name}（{len(buffer)} 行）", flush=True)
+        frame = pd.concat(buffer, ignore_index=True) if len(buffer) > 1 else buffer[0]
+        frame.to_parquet(part_path, index=False)
+        print(f"  已落盘 {part_path.name}（{len(frame)} 行）", flush=True)
         buffer = []
         part_idx += 1
+
+    def build_batch_frame(group, preds, bases) -> pd.DataFrame:
+        """向量化组装：整批一次成表，不逐行 append dict。"""
+        k = len(group)
+        h_len = args.pred_len
+        origin_iso = [eob_iso[o - 1] for o in group]
+        target_iso = [eob_iso[o:o + h_len] for o in group]
+
+        data = {
+            "contract": np.repeat(meta["contract"], k * h_len),
+            "product": np.repeat(meta["code"], k * h_len),
+            "origin_eob": np.repeat(origin_iso, h_len),
+            "session": np.repeat(
+                [session_labels.get(o, open_map.get(o, "")) for o in group], h_len
+            ),
+            "is_session_open": np.repeat(
+                np.array([int(o in open_map) for o in group], dtype=np.int8), h_len
+            ),
+            "horizon": np.tile(np.arange(1, h_len + 1, dtype=np.int8), k),
+            "target_eob": np.array([ts for lst in target_iso for ts in lst]),
+            "base_close": np.repeat(np.asarray(bases, dtype=np.float64), h_len),
+        }
+        for col in PRICE_COLS:
+            data[f"pred_{col}"] = np.concatenate(
+                [pred[col].to_numpy(dtype=np.float64) for pred in preds]
+            )
+
+        frame = pd.DataFrame(data)
+        # 时间列保持 tz-aware datetime，与 evaluate_runner / 旧结果口径一致
+        for col in ("origin_eob", "target_eob"):
+            frame[col] = pd.to_datetime(frame[col], utc=True).dt.tz_convert("Asia/Shanghai")
+        return frame
 
     chunk = batch_size
     for start in range(0, len(todo), chunk):
         group = todo[start:start + chunk]
 
-        histories, futures, bases = [], [], []
+        # 向量化切片：纯 numpy，不走 pandas
+        columns_list, futures, bases = [], [], []
         for origin in group:
-            history = bars.iloc[origin - args.lookback : origin]
-            histories.append(history)
-            futures.append(bars.index[origin : origin + args.pred_len])
-            bases.append(float(history["close"].iloc[-1]))
+            columns_list.append(vector.as_columns(origin, args.lookback))
+            futures.append(vector.future(origin, args.pred_len))
+            bases.append(float(bar_values[origin - 1, 3]))  # close 列
 
         try:
-            if chunk == 1:
-                preds = [client.predict(
-                    histories[0], pred_len=args.pred_len, lookback=args.lookback,
-                    future_timestamps=futures[0], temperature=args.temperature,
-                    top_k=args.top_k, top_p=args.top_p,
-                    sample_count=args.sample_count, seed=args.seed,
-                )]
-            else:
-                preds = client.predict_batch(
-                    histories, pred_len=args.pred_len, lookback=args.lookback,
-                    futures=futures, temperature=args.temperature,
-                    top_k=args.top_k, top_p=args.top_p,
-                    sample_count=args.sample_count, seed=args.seed,
-                )
+            preds = client.predict_batch_columns(
+                columns_list,
+                pred_len=args.pred_len,
+                lookback=args.lookback,
+                futures_iso=futures,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                top_p=args.top_p,
+                sample_count=args.sample_count,
+                seed=args.seed,
+            )
         except KronosAPIError as exc:
             failures += len(group)
             done += len(group)
@@ -299,34 +333,16 @@ def main() -> int:
                 raise SystemExit("失败率过高，中止")
             continue
 
-        for origin, pred, base_close in zip(group, preds, bases):
-            origin_eob = bars.index[origin - 1]
-            target_eob = bars.index[origin : origin + args.pred_len]
-            for h in range(args.pred_len):
-                row = {
-                    "contract": meta["contract"],
-                    "product": meta["code"],
-                    "origin_eob": origin_eob,
-                    "session": session_labels.get(origin, open_map.get(origin, "")),
-                    "is_session_open": int(origin in open_map),
-                    "horizon": h + 1,
-                    "target_eob": target_eob[h],
-                    "base_close": base_close,
-                }
-                for col in PRICE_COLS:
-                    row[f"pred_{col}"] = float(pred[col].iloc[h])
-                buffer.append(row)
-
+        buffer.append(build_batch_frame(group, preds, bases))
         done += len(group)
 
         if args.flush_every and done // args.flush_every != (done - len(group)) // args.flush_every:
             flush_buffer()
 
         if done % max(20, chunk) < chunk or done >= len(todo):
-            first = preds[0]
             print(
                 f"  [{done}/{len(todo)}] {bars.index[group[-1] - 1]} "
-                f"base={bases[-1]:.2f} pred_close_1={first['close'].iloc[0]:.2f}"
+                f"base={bases[-1]:.2f} pred_close_1={preds[0]['close'].iloc[0]:.2f}"
                 f" (batch={chunk})",
                 flush=True,
             )
