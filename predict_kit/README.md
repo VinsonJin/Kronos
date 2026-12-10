@@ -111,7 +111,32 @@ python evaluate_runner.py --pred /data/work/kronos/kronos_results/ --by-horizon 
 
 > 评估产物写在 `eval/` 子目录，且文件名以 `eval_` 开头；目录模式扫描时会自动跳过它们，不会把评估表当成预测输入。
 
-## 三、与旧脚本的关系
+## 四、解码参数（服务端已暴露）
+
+`POST /predict` 支持五个可选字段，不传则用服务端默认（`T=0.7`、`top_k=1`、`top_p=0.9`、`sample_count=1`、`seed=None`）：
+
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| `temperature` | 0.7 | 缩放 logits；**`top_k=1` 时完全无效**（argmax 不受温度影响） |
+| `top_k` | 1 | 0=关闭；**1=贪心解码，结果确定**；>1=前 k 个里随机 |
+| `top_p` | 0.9 | 核采样；仅在 `top_k=0` 时生效 |
+| `sample_count` | 1 | 并行路径数，结果取均值；显存/耗时 ×N |
+| `seed` | None | 固定随机种子；仅在有随机抽样时起作用 |
+
+CLI 对应 `--temperature / --top-k / --top-p / --sample-count / --seed`，manifest 会记录（`null` = 用服务端默认）。
+
+**实测基准（ZN，lookback 512，pred_len 5，GTX 750 Ti 2GB）**
+
+| 配置 | 耗时 | 可重复 | 峰值 reserved |
+|---|---|---|---|
+| 默认 `top_k=1` | 1.25s | ✅ | 468 MiB |
+| `top_k=0` | 1.11s | ❌ | 468 MiB |
+| `top_k=0, seed=42` | 1.11s | ✅ | 468 MiB |
+| `top_k=0, sample_count=5` | 3.08s | ❌（需配 seed） | 680 MiB |
+
+> 同卡还有 ollama `llama-server` 常驻 472 MiB；n=5 时仍有约 371 MiB 余量，不要开到 n=8 以上。
+
+## 五、与旧脚本的关系
 
 `Kronos/predict_futures.py` 已由本目录取代，保留仅作历史参考。差别：
 
@@ -123,8 +148,8 @@ python evaluate_runner.py --pred /data/work/kronos/kronos_results/ --by-horizon 
 | 输出 | CSV，含评估混在一起 | parquet 长表 + manifest，评估独立成表 |
 | 基准 | 无 | `up_share` 参照线 + `edge_vs_up` |
 
-## 四、已知限制
+## 六、已知限制
 
-1. 服务端采样参数写死（`T=1.0, top_k=0, top_p=0.9`）且无种子 → **同一输入重复调用结果有小幅差异**（实测 close 最大差 14.5bp）。要可复现需改 `kronos_server.py`。
+1. 服务端仍允许 `lookback ≤ 2048`（`KRONOS_MAX_CONTEXT`）；**512 锁只在客户端**，直连 HTTP 仍可传大值。
 2. GPU 是 GTX 750 Ti 2GB，服务端 `model_lock` 串行 → 不要在宿主开多进程并发打这个服务。
 3. 逐 bar 全量评估不可行：77 品种合计 573 万 bar，按 1.1s/次约 **72 天**。用 `--stride` 控制。
