@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="显著波动阈值(bp)，方向准确率只统计超过该阈值的样本",
     )
     p.add_argument("--by-horizon", action="store_true", help="额外输出逐 horizon 明细")
+    p.add_argument("--by-session", action="store_true", help="按交易时段（日盘/10:30/下午/夜盘）拆分统计")
     return p
 
 
@@ -186,6 +187,7 @@ def main() -> int:
         "contract",
         "product",
         "origin_eob",
+        "session",
         "horizon",
         "target_eob",
         "base_close",
@@ -205,6 +207,19 @@ def main() -> int:
 
     print("\n========== 汇总 ==========")
     print(summary.to_string(index=False, float_format=lambda v: f"{v:,.4f}"))
+
+    if args.by_session and "session" in merged.columns and merged["session"].astype(str).str.len().gt(0).any():
+        rows = []
+        for session, group in merged.groupby("session", sort=True):
+            rows.append(summarize(group, f"{session} | 全部 horizon"))
+            for horizon, sub in group.groupby("horizon", sort=True):
+                rows.append(summarize(sub, f"{session} | h={int(horizon)}"))
+        session_df = pd.DataFrame(rows)
+        session_path = out_dir / f"eval_by_session_{name}.csv"
+        session_df.to_csv(session_path, index=False)
+        print(f"\n按交易时段: {session_path}")
+        only_all = session_df[session_df["group"].str.contains("全部 horizon")]
+        print(only_all.to_string(index=False, float_format=lambda v: f"{v:,.4f}"))
 
     if args.by_horizon:
         rows = []

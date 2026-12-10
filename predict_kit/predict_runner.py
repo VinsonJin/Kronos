@@ -32,6 +32,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from kronos_kit.client import MAX_LOOKBACK, PRICE_COLS, KronosAPIError, KronosClient
 from kronos_kit.data import load_bars, resolve_contract, to_shanghai_ts
+from kronos_kit.sessions import (
+    SESSION_TITLES,
+    describe_sessions,
+    label_session,
+    session_start_positions,
+)
 
 DEFAULT_OUT_DIR = "/data/work/kronos/kronos_results"
 
@@ -57,6 +63,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--top-p", type=float, default=None, help="核采样阈值；默认用服务端值(0.9)")
     p.add_argument("--sample-count", type=int, default=None, help="并行采样路径数；默认用服务端值(1)")
     p.add_argument("--seed", type=int, default=None, help="固定随机种子（有随机抽样时才有意义）")
+    p.add_argument(
+        "--session-opens",
+        action="store_true",
+        help="只在各交易时段开盘处取预测起点（日盘/10:30/下午/夜盘）",
+    )
+    p.add_argument(
+        "--opens-offset",
+        type=int,
+        default=0,
+        help="除开盘本身外，再取开盘后第 1..K 根作为起点（默认 0=只取开盘）",
+    )
     p.add_argument("--dry-run", action="store_true", help="只打印计划，不调用模型")
     return p
 
@@ -121,6 +138,42 @@ def main() -> int:
         args.max_origins,
     )
 
+    # 会话开盘模式：只用各时段开盘（及其后 K 根）作起点，并附带时段标签
+    session_labels: dict[int, str] = {}
+
+    if args.session_opens:
+        open_positions = session_start_positions(bars.index)
+        wanted: list[int] = []
+        for pos in open_positions:
+            for k in range(args.opens_offset + 1):
+                idx = pos + k
+                if idx >= len(bars):
+                    break
+                wanted.append(idx)
+                if k == 0:
+                    session_labels[idx] = label_session(bars.index[pos])
+                else:
+                    session_labels[idx] = label_session(bars.index[pos]) + f"+{k}"
+
+        low = args.lookback
+        high = len(bars) - args.pred_len
+        wanted = [i for i in wanted if low <= i <= high]
+
+        if start_ts is not None:
+            positions = bars.index.to_series().searchsorted(start_ts, side="left")
+            wanted = [i for i in wanted if (i - 1) >= positions]
+
+        wanted = sorted(set(wanted))
+
+        if args.max_origins and len(wanted) > args.max_origins:
+            sel = np.linspace(0, len(wanted) - 1, args.max_origins)
+            wanted = [wanted[int(round(i))] for i in sel]
+
+        origins = wanted
+
+        print("\n会话分布（全量数据）：")
+        print(describe_sessions(bars.index)[["label", "title", "count"]].to_string(index=False))
+
     if not origins:
         raise SystemExit("区间内没有可用的预测起点（历史长度或数据不足）")
 
@@ -182,6 +235,7 @@ def main() -> int:
                 "contract": meta["contract"],
                 "product": meta["code"],
                 "origin_eob": origin_eob,
+                "session": session_labels.get(origin, ""),
                 "horizon": h + 1,
                 "target_eob": target,
                 "base_close": base_close,
@@ -227,6 +281,8 @@ def main() -> int:
         "pred_len": args.pred_len,
         "stride": args.stride,
         "max_origins": args.max_origins,
+        "session_opens": args.session_opens,
+        "opens_offset": args.opens_offset,
         "n_origins": len(origins),
         "n_rows": len(result),
         "failures": failures,

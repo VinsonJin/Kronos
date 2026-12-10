@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -119,7 +120,7 @@ def _read_csv(path: Path, contract: str) -> pd.DataFrame:
 
     dropped = int((~keep).sum())
     if dropped:
-        print(f"[INFO] {path.name}: 跳过 {dropped} 条非本品种/单合约行")
+        print(f"[INFO] {path.name}: 跳过 {dropped} 条非本品种/单合约行", file=sys.stderr)
 
     df = df.loc[keep].copy()
     df["eob"] = _to_shanghai(df["eob"])
