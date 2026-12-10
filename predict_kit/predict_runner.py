@@ -64,6 +64,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-count", type=int, default=None, help="并行采样路径数；默认用服务端值(1)")
     p.add_argument("--seed", type=int, default=None, help="固定随机种子（有随机抽样时才有意义）")
     p.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="一次请求送多少个窗口（>1 走 /predict_batch；显存紧时保持 1）",
+    )
+    p.add_argument(
+        "--flush-every",
+        type=int,
+        default=2000,
+        help="每跑多少起点落盘一个 part 文件（0=只在结束时落盘）",
+    )
+    p.add_argument(
         "--session-opens",
         action="store_true",
         help="只在各交易时段开盘处取预测起点（日盘/10:30/下午/夜盘）",
@@ -198,68 +210,15 @@ def main() -> int:
 
     client = KronosClient(api_url=args.api_url, timeout=args.api_timeout)
     info = client.check(args.lookback)
+    batch_size = max(1, min(args.batch_size, int(info.get("max_batch", 1) or 1))) if args.batch_size > 1 else 1
     print(
         f"服务: {info.get('model')} device={info.get('device')} "
-        f"max_context={info.get('max_context')}"
+        f"max_context={info.get('max_context')} max_batch={info.get('max_batch')}"
     )
+    if batch_size != args.batch_size:
+        print(f"批量被服务端限制为 {batch_size}")
 
-    rows: list[dict] = []
-    failures = 0
-
-    for order, origin in enumerate(origins, 1):
-        history = bars.iloc[origin - args.lookback : origin]
-        target_eob = bars.index[origin : origin + args.pred_len]
-        base_close = float(history["close"].iloc[-1])
-
-        try:
-            pred = client.predict(
-                history,
-                pred_len=args.pred_len,
-                lookback=args.lookback,
-                future_timestamps=target_eob,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                top_p=args.top_p,
-                sample_count=args.sample_count,
-                seed=args.seed,
-            )
-        except KronosAPIError as exc:
-            failures += 1
-            print(f"  [{order}/{len(origins)}] 失败 @ {bars.index[origin - 1]}: {exc}")
-            if failures >= 5 and failures >= 0.2 * order:
-                raise SystemExit("失败率过高，中止")
-            continue
-
-        origin_eob = bars.index[origin - 1]
-
-        for h in range(args.pred_len):
-            target = target_eob[h]
-            row = {
-                "contract": meta["contract"],
-                "product": meta["code"],
-                "origin_eob": origin_eob,
-                "session": session_labels.get(origin, open_map.get(origin, "")),
-                "is_session_open": int(origin in open_map),
-                "horizon": h + 1,
-                "target_eob": target,
-                "base_close": base_close,
-            }
-            for col in PRICE_COLS:
-                row[f"pred_{col}"] = float(pred[col].iloc[h])
-            rows.append(row)
-
-        if order % 20 == 0 or order == len(origins):
-            print(
-                f"  [{order}/{len(origins)}] {origin_eob} "
-                f"base={base_close:.2f} pred_close_1={pred['close'].iloc[0]:.2f}",
-                flush=True,
-            )
-
-    if not rows:
-        raise SystemExit("没有任何预测结果")
-
-    result = pd.DataFrame(rows)
-
+    # ---- 文件名（提前算，供分块落盘/断点续跑）----
     start_label = bars.index[origins[0]]
     end_label = bars.index[origins[-1]]
     stamp = (
@@ -269,8 +228,127 @@ def main() -> int:
     if args.tag:
         stamp = f"{stamp}_{args.tag}"
 
-    parquet_path = out_dir / f"{stamp}.parquet"
-    result.to_parquet(parquet_path, index=False)
+    final_path = out_dir / f"{stamp}.parquet"
+    if final_path.exists():
+        print(f"已有完整结果，跳过: {final_path.name}")
+        return 0
+
+    # ---- 断点续跑：读已有 part，跳过覆盖到的起点 ----
+    parts = sorted(out_dir.glob(f"{stamp}.part*.parquet"))
+    covered: set[pd.Timestamp] = set()
+    if parts:
+        for part in parts:
+            try:
+                covered.update(pd.read_parquet(part, columns=["origin_eob"])["origin_eob"])
+            except Exception:
+                pass
+        print(f"发现 {len(parts)} 个 part，已覆盖 {len(covered)} 个起点，继续续跑")
+
+    todo = [o for o in origins if bars.index[o - 1] not in covered]
+    if not todo:
+        print("所有起点已完成，直接合并")
+    print(f"本轮到跑起点数: {len(todo)}")
+
+    part_idx = len(parts)
+    buffer: list[dict] = []
+    failures = 0
+    done = 0
+
+    def flush_buffer() -> None:
+        nonlocal buffer, part_idx
+        if not buffer:
+            return
+        part_path = out_dir / f"{stamp}.part{part_idx:04d}.parquet"
+        pd.DataFrame(buffer).to_parquet(part_path, index=False)
+        print(f"  已落盘 {part_path.name}（{len(buffer)} 行）", flush=True)
+        buffer = []
+        part_idx += 1
+
+    chunk = batch_size
+    for start in range(0, len(todo), chunk):
+        group = todo[start:start + chunk]
+
+        histories, futures, bases = [], [], []
+        for origin in group:
+            history = bars.iloc[origin - args.lookback : origin]
+            histories.append(history)
+            futures.append(bars.index[origin : origin + args.pred_len])
+            bases.append(float(history["close"].iloc[-1]))
+
+        try:
+            if chunk == 1:
+                preds = [client.predict(
+                    histories[0], pred_len=args.pred_len, lookback=args.lookback,
+                    future_timestamps=futures[0], temperature=args.temperature,
+                    top_k=args.top_k, top_p=args.top_p,
+                    sample_count=args.sample_count, seed=args.seed,
+                )]
+            else:
+                preds = client.predict_batch(
+                    histories, pred_len=args.pred_len, lookback=args.lookback,
+                    futures=futures, temperature=args.temperature,
+                    top_k=args.top_k, top_p=args.top_p,
+                    sample_count=args.sample_count, seed=args.seed,
+                )
+        except KronosAPIError as exc:
+            failures += len(group)
+            done += len(group)
+            print(f"  [{done}/{len(todo)}] 失败 @ {bars.index[group[0] - 1]}: {exc}")
+            if failures >= 5 and failures >= 0.2 * max(done, 1):
+                flush_buffer()
+                raise SystemExit("失败率过高，中止")
+            continue
+
+        for origin, pred, base_close in zip(group, preds, bases):
+            origin_eob = bars.index[origin - 1]
+            target_eob = bars.index[origin : origin + args.pred_len]
+            for h in range(args.pred_len):
+                row = {
+                    "contract": meta["contract"],
+                    "product": meta["code"],
+                    "origin_eob": origin_eob,
+                    "session": session_labels.get(origin, open_map.get(origin, "")),
+                    "is_session_open": int(origin in open_map),
+                    "horizon": h + 1,
+                    "target_eob": target_eob[h],
+                    "base_close": base_close,
+                }
+                for col in PRICE_COLS:
+                    row[f"pred_{col}"] = float(pred[col].iloc[h])
+                buffer.append(row)
+
+        done += len(group)
+
+        if args.flush_every and done // args.flush_every != (done - len(group)) // args.flush_every:
+            flush_buffer()
+
+        if done % max(20, chunk) < chunk or done >= len(todo):
+            first = preds[0]
+            print(
+                f"  [{done}/{len(todo)}] {bars.index[group[-1] - 1]} "
+                f"base={bases[-1]:.2f} pred_close_1={first['close'].iloc[0]:.2f}"
+                f" (batch={chunk})",
+                flush=True,
+            )
+
+    if buffer:
+        flush_buffer()
+
+    # ---- 合并 part ----
+    parts = sorted(out_dir.glob(f"{stamp}.part*.parquet"))
+    if not parts:
+        raise SystemExit("没有任何预测结果")
+
+    result = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
+    result = result.drop_duplicates(subset=["origin_eob", "horizon"])
+    result.sort_values(["origin_eob", "horizon"], inplace=True)
+    result.reset_index(drop=True, inplace=True)
+    result.to_parquet(final_path, index=False)
+
+    for part in parts:
+        part.unlink()
+
+    parquet_path = final_path
 
     manifest = {
         "contract": meta["contract"],

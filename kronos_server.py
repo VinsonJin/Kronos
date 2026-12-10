@@ -152,6 +152,9 @@ DEFAULT_TOP_P = float(os.getenv("KRONOS_TOP_P", "0.9"))
 DEFAULT_SAMPLE_COUNT = int(os.getenv("KRONOS_SAMPLE_COUNT", "1"))
 MAX_SAMPLE_COUNT = 16
 
+# 单次 /predict_batch 允许的最大窗口数（2GB 卡实测 batch=32 是上限，留出余量默认 8）
+MAX_BATCH = int(os.getenv("KRONOS_MAX_BATCH", "8"))
+
 
 class PredictRequest(BaseModel):
 
@@ -181,6 +184,101 @@ class PredictRequest(BaseModel):
 
     # seed: 固定随机种子（仅在有随机抽样时起作用）
     seed: Optional[int] = Field(default=None)
+
+
+class BatchItem(BaseModel):
+    """一个预测窗口。"""
+
+    history: list[dict]
+
+    # 给出则按真实未来时间戳输出；不给则按 interval 递推
+    future_timestamps: Optional[list[str]] = None
+
+
+class PredictBatchRequest(BaseModel):
+    """批量预测：同一请求内所有窗口共用 lookback / pred_len / 解码参数。"""
+
+    items: list[BatchItem]
+
+    pred_len: int = Field(default=5, ge=1, le=100)
+
+    interval: int = Field(default=1, ge=1)
+
+    lookback: int = Field(default=512, ge=10)
+
+    temperature: float = Field(default=DEFAULT_TEMPERATURE, gt=0.0, le=5.0)
+
+    top_k: int = Field(default=DEFAULT_TOP_K, ge=0, le=1024)
+
+    top_p: float = Field(default=DEFAULT_TOP_P, gt=0.0, le=1.0)
+
+    sample_count: int = Field(default=DEFAULT_SAMPLE_COUNT, ge=1, le=MAX_SAMPLE_COUNT)
+
+    seed: Optional[int] = Field(default=None)
+
+
+def _history_to_frame(history: list[dict], lookback: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """把请求里的 history 转成 (价格 DataFrame, 带 eob 的 DataFrame)。共用校验逻辑。"""
+    if len(history) < lookback:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Insufficient history: received {len(history)}, required {lookback}",
+        )
+
+    frame = pd.DataFrame(history).tail(lookback).copy()
+
+    required_cols = ["eob"] + PRICE_COLS
+    missing_cols = [c for c in required_cols if c not in frame.columns]
+    if missing_cols:
+        raise HTTPException(status_code=400, detail=f"Missing columns: {missing_cols}")
+
+    frame["eob"] = pd.to_datetime(frame["eob"], utc=True, errors="coerce").dt.tz_convert("Asia/Shanghai")
+    if frame["eob"].isna().any():
+        raise HTTPException(status_code=400, detail="Invalid history timestamps")
+
+    for col in PRICE_COLS:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if frame[PRICE_COLS].isna().any().any():
+        raise HTTPException(status_code=400, detail="Invalid numeric values in history")
+
+    return frame.sort_values("eob").reset_index(drop=True), frame
+
+
+def _build_y_timestamp(
+    history: pd.DataFrame, future_timestamps: Optional[list[str]], pred_len: int, interval: int
+) -> pd.Series:
+    """构造未来时间戳（真实时间戳优先，否则按 interval 递推）。"""
+    if future_timestamps is not None:
+        if len(future_timestamps) != pred_len:
+            raise HTTPException(
+                status_code=400, detail="future_timestamps length must equal pred_len"
+            )
+        series = pd.Series(
+            pd.to_datetime(future_timestamps, utc=True, errors="coerce")
+        ).dt.tz_convert("Asia/Shanghai")
+        if series.isna().any():
+            raise HTTPException(status_code=400, detail="Invalid future timestamps")
+        return series
+
+    last_timestamp = history["eob"].iloc[-1]
+    return pd.Series(
+        pd.date_range(
+            start=last_timestamp + pd.Timedelta(minutes=interval),
+            periods=pred_len,
+            freq=f"{interval}min",
+        )
+    )
+
+
+def _frame_to_predictions(result: pd.DataFrame) -> list[dict]:
+    """预测结果 DataFrame -> 可 JSON 序列化的行列表。"""
+    items = []
+    for timestamp, row in result.iterrows():
+        item = {"eob": pd.Timestamp(timestamp).isoformat()}
+        for col in PRICE_COLS:
+            item[col] = float(row[col])
+        items.append(item)
+    return items
 
 
 # ============================================================
@@ -227,6 +325,7 @@ def info():
         "tokenizer": TOKENIZER_REPO,
         "device": DEVICE,
         "max_context": MAX_CONTEXT,
+        "max_batch": MAX_BATCH,
         "decoding_defaults": {
             "temperature": DEFAULT_TEMPERATURE,
             "top_k": DEFAULT_TOP_K,
@@ -427,3 +526,110 @@ def predict(request: PredictRequest):
             status_code=500,
             detail=str(e)
         )
+
+
+# ============================================================
+# 批量预测接口
+# ============================================================
+
+@app.post("/predict_batch")
+def predict_batch(request: PredictBatchRequest):
+
+    if predictor is None:
+        raise HTTPException(status_code=503, detail="Model is not ready")
+
+    n_items = len(request.items)
+    if n_items == 0:
+        raise HTTPException(status_code=400, detail="items cannot be empty")
+
+    if n_items > MAX_BATCH:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"batch too large: {n_items} > MAX_BATCH({MAX_BATCH})。"
+                "显存有限，请调大环境变量 KRONOS_MAX_BATCH 前先实测"
+            ),
+        )
+
+    if request.lookback > MAX_CONTEXT:
+        raise HTTPException(
+            status_code=400, detail=f"lookback cannot exceed {MAX_CONTEXT}"
+        )
+
+    try:
+        df_list, x_list, y_list = [], [], []
+
+        for idx, item in enumerate(request.items):
+            history, _ = _history_to_frame(item.history, request.lookback)
+
+            if history["eob"].duplicated().any():
+                raise HTTPException(
+                    status_code=400, detail=f"duplicated eob in item {idx}"
+                )
+
+            x_df = history[PRICE_COLS].copy()
+            x_timestamp = pd.Series(history["eob"])
+            y_timestamp = _build_y_timestamp(
+                history, item.future_timestamps, request.pred_len, request.interval
+            )
+
+            df_list.append(x_df.reset_index(drop=True))
+            x_list.append(x_timestamp.reset_index(drop=True))
+            y_list.append(y_timestamp.reset_index(drop=True))
+
+        with model_lock:
+            old_max_context = predictor.max_context
+            predictor.max_context = request.lookback
+
+            if request.seed is not None:
+                torch.manual_seed(int(request.seed))
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(int(request.seed))
+
+            try:
+                with torch.inference_mode():
+                    results = predictor.predict_batch(
+                        df_list=df_list,
+                        x_timestamp_list=x_list,
+                        y_timestamp_list=y_list,
+                        pred_len=request.pred_len,
+                        T=request.temperature,
+                        top_k=request.top_k,
+                        top_p=request.top_p,
+                        sample_count=request.sample_count,
+                        verbose=False,
+                    )
+            finally:
+                predictor.max_context = old_max_context
+
+        if len(results) != n_items:
+            raise RuntimeError(
+                f"Unexpected batch result count: {len(results)} != {n_items}"
+            )
+
+        return {
+            "success": True,
+            "model": MODEL_REPO,
+            "device": DEVICE,
+            "n_items": n_items,
+            "pred_len": request.pred_len,
+            "lookback": request.lookback,
+            "decoding": {
+                "temperature": request.temperature,
+                "top_k": request.top_k,
+                "top_p": request.top_p,
+                "sample_count": request.sample_count,
+                "seed": request.seed,
+                "deterministic": request.top_k == 1,
+            },
+            "results": [
+                {"predictions": _frame_to_predictions(res)} for res in results
+            ],
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))

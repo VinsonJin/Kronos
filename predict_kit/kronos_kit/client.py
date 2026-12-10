@@ -240,3 +240,144 @@ class KronosClient:
             raise KronosAPIError("返回的预测值存在 NaN")
 
         return pred_df.set_index("eob")[PRICE_COLS]
+
+    # ------------------------------------------------------------------
+    # 批量预测
+    # ------------------------------------------------------------------
+    def predict_batch(
+        self,
+        histories: list[pd.DataFrame],
+        pred_len: int,
+        lookback: Optional[int] = None,
+        futures: Optional[list[Sequence]] = None,
+        temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        sample_count: Optional[int] = None,
+        seed: Optional[int] = None,
+    ) -> list[pd.DataFrame]:
+        """一次请求预测多个窗口（所有窗口共用 lookback / pred_len）。"""
+        if not histories:
+            raise KronosAPIError("histories 不能为空")
+
+        if lookback is None:
+            lookback = len(histories[0])
+
+        if futures is not None and len(futures) != len(histories):
+            raise KronosAPIError(
+                f"futures 长度 {len(futures)} != histories 长度 {len(histories)}"
+            )
+
+        items = []
+        for idx, history in enumerate(histories):
+            df = history
+            if "eob" not in df.columns:
+                if df.index.name in ("eob", "datetime"):
+                    df = df.reset_index().rename(columns={df.index.name: "eob"})
+                else:
+                    raise KronosAPIError(f"第 {idx} 个窗口缺少 eob 列/索引")
+
+            missing = [c for c in PRICE_COLS if c not in df.columns]
+            if missing:
+                raise KronosAPIError(f"第 {idx} 个窗口缺少列: {missing}")
+
+            if len(df) < lookback:
+                raise KronosAPIError(
+                    f"第 {idx} 个窗口行数不足: {len(df)} < lookback {lookback}"
+                )
+
+            df = df.tail(lookback).reset_index(drop=True)
+            records = []
+            for row in df[["eob"] + PRICE_COLS].to_dict(orient="records"):
+                values = {}
+                for col in PRICE_COLS:
+                    value = float(row[col])
+                    if not np.isfinite(value):
+                        raise KronosAPIError(f"第 {idx} 个窗口列 {col} 存在非有限值")
+                    values[col] = value
+                records.append(
+                    {"eob": _tz(pd.Series([row["eob"]])).iloc[0].isoformat(), **values}
+                )
+
+            item = {"history": records}
+            if futures is not None:
+                stamps = list(futures[idx])
+                if len(stamps) != pred_len:
+                    raise KronosAPIError(
+                        f"第 {idx} 个窗口 future 长度 {len(stamps)} != pred_len {pred_len}"
+                    )
+                item["future_timestamps"] = [
+                    ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+                    for ts in _tz(pd.Series(stamps))
+                ]
+            items.append(item)
+
+        payload = {
+            "items": items,
+            "pred_len": int(pred_len),
+            "interval": 1,
+            "lookback": int(lookback),
+        }
+
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if top_k is not None:
+            payload["top_k"] = int(top_k)
+        if top_p is not None:
+            payload["top_p"] = float(top_p)
+        if sample_count is not None:
+            payload["sample_count"] = int(sample_count)
+        if seed is not None:
+            payload["seed"] = int(seed)
+
+        try:
+            resp = requests.post(
+                f"{self.api_url}/predict_batch", json=payload, timeout=self.timeout
+            )
+            resp.raise_for_status()
+            result = resp.json()
+        except requests.Timeout as exc:
+            raise KronosAPIError(
+                f"批量预测超时（{self.timeout}s，batch={len(items)}）"
+            ) from exc
+        except requests.RequestException as exc:
+            detail = ""
+            if getattr(exc, "response", None) is not None:
+                detail = f"; body={exc.response.text[:500]}"
+            raise KronosAPIError(f"批量预测请求失败: {exc}{detail}") from exc
+
+        if not result.get("success"):
+            raise KronosAPIError(f"服务返回失败: {result}")
+
+        results = result.get("results")
+        if not isinstance(results, list) or len(results) != len(items):
+            raise KronosAPIError(
+                f"批量返回条数异常: 期望 {len(items)}，实际 "
+                f"{len(results) if isinstance(results, list) else 'invalid'}"
+            )
+
+        frames = []
+        for idx, item in enumerate(results):
+            predictions = item.get("predictions")
+            if not isinstance(predictions, list) or len(predictions) != pred_len:
+                raise KronosAPIError(f"第 {idx} 个窗口预测条数异常")
+
+            frame = pd.DataFrame(predictions)
+            missing = [c for c in ["eob"] + PRICE_COLS if c not in frame.columns]
+            if missing:
+                raise KronosAPIError(f"第 {idx} 个窗口返回缺少列: {missing}")
+
+            frame["eob"] = _tz(frame["eob"])
+            for col in PRICE_COLS:
+                frame[col] = pd.to_numeric(frame[col], errors="coerce")
+            if frame[PRICE_COLS].isna().any().any():
+                raise KronosAPIError(f"第 {idx} 个窗口预测值存在 NaN")
+
+            frames.append(frame.set_index("eob")[PRICE_COLS])
+
+        return frames
+
+    def max_batch(self) -> int:
+        """服务端允许的单次批量上限。"""
+        info = self.info()
+        return int(info.get("max_batch", 1) or 1)
