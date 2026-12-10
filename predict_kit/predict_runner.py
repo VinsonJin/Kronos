@@ -138,11 +138,15 @@ def main() -> int:
         args.max_origins,
     )
 
-    # 会话开盘模式：只用各时段开盘（及其后 K 根）作起点，并附带时段标签
+    # 会话开盘位置 -> 标签（全量模式下也保留，便于事后按开盘切分统计）
+    open_map = {
+        pos: label_session(bars.index[pos])
+        for pos in session_start_positions(bars.index)
+    }
     session_labels: dict[int, str] = {}
 
     if args.session_opens:
-        open_positions = session_start_positions(bars.index)
+        open_positions = sorted(open_map)
         wanted: list[int] = []
         for pos in open_positions:
             for k in range(args.opens_offset + 1):
@@ -150,10 +154,9 @@ def main() -> int:
                 if idx >= len(bars):
                     break
                 wanted.append(idx)
-                if k == 0:
-                    session_labels[idx] = label_session(bars.index[pos])
-                else:
-                    session_labels[idx] = label_session(bars.index[pos]) + f"+{k}"
+                session_labels[idx] = (
+                    open_map[pos] if k == 0 else f"{open_map[pos]}+{k}"
+                )
 
         low = args.lookback
         high = len(bars) - args.pred_len
@@ -235,7 +238,8 @@ def main() -> int:
                 "contract": meta["contract"],
                 "product": meta["code"],
                 "origin_eob": origin_eob,
-                "session": session_labels.get(origin, ""),
+                "session": session_labels.get(origin, open_map.get(origin, "")),
+                "is_session_open": int(origin in open_map),
                 "horizon": h + 1,
                 "target_eob": target,
                 "base_close": base_close,
