@@ -107,6 +107,11 @@ class KronosClient:
         lookback: Optional[int] = None,
         interval: int = 1,
         future_timestamps: Optional[Sequence] = None,
+        temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        sample_count: Optional[int] = None,
+        seed: Optional[int] = None,
     ) -> pd.DataFrame:
         """对一段历史做预测。
 
@@ -171,6 +176,18 @@ class KronosClient:
             "interval": int(interval),
             "lookback": int(lookback),
         }
+
+        # 解码参数：None 表示用服务端默认
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if top_k is not None:
+            payload["top_k"] = int(top_k)
+        if top_p is not None:
+            payload["top_p"] = float(top_p)
+        if sample_count is not None:
+            payload["sample_count"] = int(sample_count)
+        if seed is not None:
+            payload["seed"] = int(seed)
 
         if future_timestamps is not None:
             stamps = list(future_timestamps)

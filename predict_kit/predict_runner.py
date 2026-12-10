@@ -52,6 +52,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-timeout", type=int, default=300)
     p.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
     p.add_argument("--tag", default="", help="输出文件名附加标记")
+    p.add_argument("--temperature", type=float, default=None, help="温度；默认用服务端值(0.7)")
+    p.add_argument("--top-k", type=int, default=None, help="0=关闭 1=贪心(确定性)；默认用服务端值(1)")
+    p.add_argument("--top-p", type=float, default=None, help="核采样阈值；默认用服务端值(0.9)")
+    p.add_argument("--sample-count", type=int, default=None, help="并行采样路径数；默认用服务端值(1)")
+    p.add_argument("--seed", type=int, default=None, help="固定随机种子（有随机抽样时才有意义）")
     p.add_argument("--dry-run", action="store_true", help="只打印计划，不调用模型")
     return p
 
@@ -156,6 +161,11 @@ def main() -> int:
                 pred_len=args.pred_len,
                 lookback=args.lookback,
                 future_timestamps=target_eob,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                top_p=args.top_p,
+                sample_count=args.sample_count,
+                seed=args.seed,
             )
         except KronosAPIError as exc:
             failures += 1
@@ -221,6 +231,14 @@ def main() -> int:
         "n_rows": len(result),
         "failures": failures,
         "data_source": args.source,
+        "decoding": {
+            "temperature": args.temperature,
+            "top_k": args.top_k,
+            "top_p": args.top_p,
+            "sample_count": args.sample_count,
+            "seed": args.seed,
+            "note": "null 表示使用服务端默认值",
+        },
         "model": info.get("model"),
         "device": info.get("device"),
         "created_at": datetime.now().isoformat(timespec="seconds"),

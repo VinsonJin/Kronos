@@ -145,6 +145,14 @@ app = FastAPI(
 # 请求数据结构
 # ============================================================
 
+# 默认解码参数（可由请求覆盖）
+DEFAULT_TEMPERATURE = float(os.getenv("KRONOS_TEMPERATURE", "0.7"))
+DEFAULT_TOP_K = int(os.getenv("KRONOS_TOP_K", "1"))       # 1=贪心解码，结果确定
+DEFAULT_TOP_P = float(os.getenv("KRONOS_TOP_P", "0.9"))
+DEFAULT_SAMPLE_COUNT = int(os.getenv("KRONOS_SAMPLE_COUNT", "1"))
+MAX_SAMPLE_COUNT = 16
+
+
 class PredictRequest(BaseModel):
 
     history: list[dict]
@@ -157,6 +165,22 @@ class PredictRequest(BaseModel):
 
     # 历史评估时可以直接传入真实未来时间戳
     future_timestamps: Optional[list[str]] = None
+
+    # ---- 解码参数 ----
+    # temperature: 缩放 logits；top_k=1 时 argmax 不受温度影响
+    temperature: float = Field(default=DEFAULT_TEMPERATURE, gt=0.0, le=5.0)
+
+    # top_k: 0=关闭；1=贪心（确定性）；>1=前 k 个里随机
+    top_k: int = Field(default=DEFAULT_TOP_K, ge=0, le=1024)
+
+    # top_p: 核采样阈值；1.0=关闭；仅在 top_k=0 时生效
+    top_p: float = Field(default=DEFAULT_TOP_P, gt=0.0, le=1.0)
+
+    # sample_count: 并行采样路径数，最后取均值
+    sample_count: int = Field(default=DEFAULT_SAMPLE_COUNT, ge=1, le=MAX_SAMPLE_COUNT)
+
+    # seed: 固定随机种子（仅在有随机抽样时起作用）
+    seed: Optional[int] = Field(default=None)
 
 
 # ============================================================
@@ -203,6 +227,14 @@ def info():
         "tokenizer": TOKENIZER_REPO,
         "device": DEVICE,
         "max_context": MAX_CONTEXT,
+        "decoding_defaults": {
+            "temperature": DEFAULT_TEMPERATURE,
+            "top_k": DEFAULT_TOP_K,
+            "top_p": DEFAULT_TOP_P,
+            "sample_count": DEFAULT_SAMPLE_COUNT,
+            "max_sample_count": MAX_SAMPLE_COUNT,
+            "note": "top_k=1 为贪心解码，结果确定且 temperature/top_p 不生效",
+        },
         "gpu_memory": gpu_memory
     }
 
@@ -327,6 +359,13 @@ def predict(request: PredictRequest):
         with model_lock:
             old_max_context = predictor.max_context
             predictor.max_context = request.lookback
+
+            # 固定随机种子（仅对随机抽样生效；top_k=1 时本来就不随机）
+            if request.seed is not None:
+                torch.manual_seed(int(request.seed))
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(int(request.seed))
+
             try:
 
                 with torch.inference_mode():
@@ -336,10 +375,10 @@ def predict(request: PredictRequest):
                         x_timestamp=x_timestamp,
                         y_timestamp=y_timestamp,
                         pred_len=request.pred_len,
-                        T=1.0,
-                        top_k=0,
-                        top_p=0.9,
-                        sample_count=1,
+                        T=request.temperature,
+                        top_k=request.top_k,
+                        top_p=request.top_p,
+                        sample_count=request.sample_count,
                         verbose=False
                     )
             finally:
@@ -366,6 +405,14 @@ def predict(request: PredictRequest):
             "device": DEVICE,
             "pred_len": request.pred_len,
             "lookback": request.lookback,
+            "decoding": {
+                "temperature": request.temperature,
+                "top_k": request.top_k,
+                "top_p": request.top_p,
+                "sample_count": request.sample_count,
+                "seed": request.seed,
+                "deterministic": request.top_k == 1,
+            },
             "predictions": predictions
         }
 
