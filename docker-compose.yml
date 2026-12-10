@@ -1,0 +1,44 @@
+
+services:
+  kronos:
+    build:
+      context: .
+      network: host
+      args:
+        - HTTP_PROXY=http://127.0.0.1:7890
+        - HTTPS_PROXY=http://127.0.0.1:7890
+        - NO_PROXY=localhost,127.0.0.1,::1
+      dockerfile: Dockerfile
+
+    container_name: kronos
+
+    ports:
+      - "127.0.0.1:18000:8000"
+
+    restart: unless-stopped
+
+    gpus: all
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      HF_HOME: /root/.cache/huggingface
+      PYTHONUNBUFFERED: "1"
+      HTTP_PROXY: "http://host.docker.internal:7890"
+      HTTPS_PROXY: "http://host.docker.internal:7890"
+      ALL_PROXY: "http://host.docker.internal:7890"
+      NO_PROXY: "localhost,127.0.0.1,::1"
+
+    volumes:
+      - ./:/app
+      - /data/docker_app_data/kronos/huggingface:/root/.cache/huggingface
+      - /data/docker_app_data/kronos/models:/data/models
+      - /data/work/codeup/FuturesData/em_data/continuous:/data/futures/continuous:ro
+
+    working_dir: /app
+
+    stdin_open: true
+    tty: true

@@ -1,0 +1,382 @@
+import os
+import json
+import threading
+import traceback
+from contextlib import asynccontextmanager
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import torch
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from huggingface_hub import hf_hub_download
+
+from model import Kronos, KronosTokenizer, KronosPredictor
+
+
+# ============================================================
+# 模型配置
+# ============================================================
+
+TOKENIZER_REPO = "NeoQuasar/Kronos-Tokenizer-base"
+TOKENIZER_REVISION = "0e0117387f39004a9016484a186a908917e22426"
+
+MODEL_REPO = "NeoQuasar/Kronos-base"
+MODEL_REVISION = None
+
+PRICE_COLS = ["open", "high", "low", "close", "volume", "amount"]
+
+MAX_CONTEXT = int(os.getenv("KRONOS_MAX_CONTEXT", "2048"))
+
+DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+predictor = None
+model_lock = threading.Lock()
+
+
+# ============================================================
+# 加载模型
+# ============================================================
+
+def load_kronos(max_context=2048):
+    print("=" * 60)
+    print("Loading Kronos-base")
+    print("=" * 60)
+
+    print("Loading Tokenizer config...")
+
+    tokenizer_config_path = hf_hub_download(
+        repo_id=TOKENIZER_REPO,
+        filename="config.json",
+        revision=TOKENIZER_REVISION
+    )
+
+    with open(tokenizer_config_path, "r", encoding="utf-8") as f:
+        tokenizer_config = json.load(f)
+
+    print("Loading Kronos Tokenizer...")
+
+    tokenizer = KronosTokenizer.from_pretrained(
+        TOKENIZER_REPO,
+        revision=TOKENIZER_REVISION,
+        **tokenizer_config
+    )
+
+    print("Loading Model config...")
+
+    model_config_path = hf_hub_download(
+        repo_id=MODEL_REPO,
+        filename="config.json",
+        revision=MODEL_REVISION
+    )
+
+    with open(model_config_path, "r", encoding="utf-8") as f:
+        model_config = json.load(f)
+
+    print("Loading Kronos-base...")
+
+    model = Kronos.from_pretrained(
+        MODEL_REPO,
+        revision=MODEL_REVISION,
+        **model_config
+    )
+
+    model = model.to(DEVICE)
+    tokenizer = tokenizer.to(DEVICE)
+
+    model.eval()
+
+    result = KronosPredictor(
+        model,
+        tokenizer,
+        device=DEVICE,
+        max_context=max_context
+    )
+
+    print("=" * 60)
+    print("Kronos-base loaded successfully")
+    print("Device:", DEVICE)
+    print("Max context:", max_context)
+
+    if torch.cuda.is_available():
+        print(
+            "GPU allocated:",
+            round(torch.cuda.memory_allocated() / 1024**2, 2),
+            "MB"
+        )
+
+    print("=" * 60)
+
+    return result
+
+
+# ============================================================
+# FastAPI 生命周期
+# ============================================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global predictor
+
+    # 服务启动时只加载一次模型
+    predictor = load_kronos(MAX_CONTEXT)
+
+    yield
+
+    # 服务关闭时释放模型
+    predictor = None
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    print("Kronos server stopped")
+
+
+app = FastAPI(
+    title="Kronos Prediction API",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+
+# ============================================================
+# 请求数据结构
+# ============================================================
+
+class PredictRequest(BaseModel):
+
+    history: list[dict]
+
+    pred_len: int = Field(default=5, ge=1, le=100)
+
+    interval: int = Field(default=1, ge=1)
+
+    lookback: int = Field(default=512, ge=10)
+
+    # 历史评估时可以直接传入真实未来时间戳
+    future_timestamps: Optional[list[str]] = None
+
+
+# ============================================================
+# 健康检查
+# ============================================================
+
+@app.get("/health")
+def health():
+
+    return {
+        "status": "ok" if predictor is not None else "loading",
+        "model": MODEL_REPO,
+        "device": DEVICE
+    }
+
+
+# ============================================================
+# 模型信息
+# ============================================================
+
+@app.get("/info")
+def info():
+
+    if predictor is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Model is not ready"
+        )
+
+    gpu_memory = None
+
+    if torch.cuda.is_available():
+        gpu_memory = {
+            "allocated_mb": round(
+                torch.cuda.memory_allocated() / 1024**2, 2
+            ),
+            "reserved_mb": round(
+                torch.cuda.memory_reserved() / 1024**2, 2
+            )
+        }
+
+    return {
+        "model": MODEL_REPO,
+        "tokenizer": TOKENIZER_REPO,
+        "device": DEVICE,
+        "max_context": MAX_CONTEXT,
+        "gpu_memory": gpu_memory
+    }
+
+
+# ============================================================
+# 预测接口
+# ============================================================
+
+@app.post("/predict")
+def predict(request: PredictRequest):
+
+    if predictor is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Model is not ready"
+        )
+
+    if request.lookback > MAX_CONTEXT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"lookback cannot exceed {MAX_CONTEXT}"
+        )
+
+    if len(request.history) < request.lookback:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Insufficient history: "
+                f"received {len(request.history)}, "
+                f"required {request.lookback}"
+            )
+        )
+
+    try:
+        # 只使用最近 lookback 条历史数据
+        history = pd.DataFrame(request.history)
+        history = history.tail(request.lookback).copy()
+
+        required_cols = ["eob"] + PRICE_COLS
+
+        missing_cols = [
+            col for col in required_cols
+            if col not in history.columns
+        ]
+
+        if missing_cols:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing columns: {missing_cols}"
+            )
+
+        # 时间戳统一转换为上海时区
+        history["eob"] = pd.to_datetime(
+            history["eob"],
+            utc=True,
+            errors="coerce"
+        ).dt.tz_convert("Asia/Shanghai")
+
+        if history["eob"].isna().any():
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid history timestamps"
+            )
+
+        # 数值列转换
+        for col in PRICE_COLS:
+            history[col] = pd.to_numeric(
+                history[col],
+                errors="coerce"
+            )
+
+        if history[PRICE_COLS].isna().any().any():
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid numeric values in history"
+            )
+
+        history = history.sort_values("eob").reset_index(drop=True)
+
+        x_df = history[PRICE_COLS].copy()
+
+        # 必须使用 pandas Series，供 Kronos 内部 .dt 访问
+        x_timestamp = pd.Series(history["eob"])
+
+        # 未来时间戳
+        if request.future_timestamps is not None:
+
+            if len(request.future_timestamps) != request.pred_len:
+                raise HTTPException(
+                    status_code=400,
+                    detail="future_timestamps length must equal pred_len"
+                )
+
+            y_timestamp = pd.Series(
+                pd.to_datetime(
+                    request.future_timestamps,
+                    utc=True,
+                    errors="coerce"
+                )
+            ).dt.tz_convert("Asia/Shanghai")
+
+            if y_timestamp.isna().any():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid future timestamps"
+                )
+
+        else:
+
+            last_timestamp = history["eob"].iloc[-1]
+
+            y_timestamp = pd.Series(
+                pd.date_range(
+                    start=last_timestamp
+                    + pd.Timedelta(minutes=request.interval),
+                    periods=request.pred_len,
+                    freq=f"{request.interval}min"
+                )
+            )
+
+        # GPU 推理串行执行
+        with model_lock:
+            old_max_context = predictor.max_context
+            predictor.max_context = request.lookback
+            try:
+
+                with torch.inference_mode():
+
+                    result = predictor.predict(
+                        df=x_df,
+                        x_timestamp=x_timestamp,
+                        y_timestamp=y_timestamp,
+                        pred_len=request.pred_len,
+                        T=1.0,
+                        top_k=0,
+                        top_p=0.9,
+                        sample_count=1,
+                        verbose=False
+                    )
+            finally:
+                # 恢复原始配置
+                predictor.max_context = old_max_context
+        # 转换为 JSON 可序列化结构
+        predictions = []
+
+        for timestamp, row in result.iterrows():
+
+            item = {
+                "eob": pd.Timestamp(timestamp).isoformat()
+            }
+
+            for col in PRICE_COLS:
+                value = row[col]
+                item[col] = float(value)
+
+            predictions.append(item)
+
+        return {
+            "success": True,
+            "model": MODEL_REPO,
+            "device": DEVICE,
+            "pred_len": request.pred_len,
+            "lookback": request.lookback,
+            "predictions": predictions
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
