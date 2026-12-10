@@ -11,6 +11,60 @@ import requests
 
 PRICE_COLS = ["open", "high", "low", "close", "volume", "amount"]
 
+# 品种代码（连续合约，如 ZN/CU/TA）与带月份的单合约（如 cu2512）
+CONTINUOUS_PRODUCT_RE = re.compile(r"^[A-Z]+$")
+DATED_PRODUCT_RE = re.compile(r"^[A-Z]+\d{3,4}$")
+
+# Kronos-base 官方训练上下文长度；超过该值属分布外，默认锁死。
+DEFAULT_LOOKBACK = 512
+MAX_LOOKBACK = 512
+
+# 预测/评估输出目录（容器内路径，宿主机挂载 /data/work/kronos/kronos_results）
+DEFAULT_OUTPUT_DIR = "/data/kronos_results"
+DEFAULT_API_URL = "http://127.0.0.1:8000"
+
+
+def parse_symbol(raw_symbol):
+    """把行情里的合约标识统一成 StrategySimulator 口径。
+
+    兼容三种写法：'SHFE.ZN' / 'SHFE_ZN' / 'zn'。
+    返回 (exchange, product, contract, is_continuous)，其中：
+        contract = 'SHFE.ZN'  ← 与 Tools.tools.read_em_main_contract_data
+                                生成的 df['contract'] 列完全一致
+        product  = 'ZN'       ← 品种代码（StrategySimulator CLI 用小写 'zn'）
+        is_continuous         ← False 表示带月份的单合约（如 SHFE.cu2512）
+    """
+    text = str(raw_symbol).strip().upper()
+
+    if not text:
+        raise ValueError("Empty symbol")
+
+    if "." in text:
+        exchange, product = text.split(".", 1)
+    elif "_" in text:
+        exchange, product = text.rsplit("_", 1)
+    else:
+        exchange, product = "", text
+
+    exchange = exchange.strip()
+    product = product.strip()
+
+    if not product:
+        raise ValueError(f"Cannot parse product code from symbol: {raw_symbol}")
+
+    if CONTINUOUS_PRODUCT_RE.match(product):
+        is_continuous = True
+    elif DATED_PRODUCT_RE.match(product):
+        is_continuous = False
+    else:
+        raise ValueError(
+            f"Unexpected product code '{product}' in symbol: {raw_symbol}"
+        )
+
+    contract = f"{exchange}.{product}" if exchange else product
+
+    return exchange, product, contract, is_continuous
+
 
 # ============================================================
 # HTTP API
@@ -49,10 +103,17 @@ def check_api(api_url, lookback):
             f"lookback={lookback} exceeds server max_context={max_context}"
         )
 
+    if lookback > MAX_LOOKBACK:
+        print(
+            f"[WARN] lookback={lookback} 超过 Kronos-base 训练上下文 "
+            f"{MAX_LOOKBACK}，属分布外，结果不可信"
+        )
+
     print(f"Kronos API: {base_url}")
     print(f"Model: {info.get('model', 'unknown')}")
     print(f"Device: {info.get('device', 'unknown')}")
     print(f"Server max_context: {max_context}")
+    print(f"Effective lookback: {lookback}")
 
     return base_url
 
@@ -184,6 +245,46 @@ def load_csv(csv_path):
     df = df.dropna(subset=["symbol", "eob"] + PRICE_COLS)
     df["symbol"] = df["symbol"].astype(str)
 
+    # 统一到 StrategySimulator 口径：contract=SHFE.ZN, product=ZN
+    parsed = []
+    for raw in df["symbol"]:
+        try:
+            parsed.append(parse_symbol(raw))
+        except ValueError:
+            parsed.append(None)
+
+    unknown = sorted({s for s, p in zip(df["symbol"], parsed) if p is None})
+    if unknown:
+        print(f"[WARN] 无法解析的 symbol，已跳过: {unknown}")
+
+    df = df.assign(_parsed=parsed)
+    df = df[df["_parsed"].notna()].copy()
+
+    if df.empty:
+        raise ValueError("No parsable symbol in CSV")
+
+    df["exchange"] = [p[0] for p in df["_parsed"]]
+    df["product"] = [p[1] for p in df["_parsed"]]
+    df["contract"] = [p[2] for p in df["_parsed"]]
+    df["is_continuous"] = [p[3] for p in df["_parsed"]]
+
+    # 部分连续合约 CSV 混入了带月份的单合约行，只保留连续合约
+    dated = int((~df["is_continuous"]).sum())
+    if dated:
+        samples = (
+            df.loc[~df["is_continuous"], "symbol"]
+            .unique()[:3]
+            .tolist()
+        )
+        print(
+            f"[INFO] 跳过非连续（带月份）合约行 {dated} 条，如 {samples}"
+        )
+
+    df = df[df["is_continuous"]].drop(columns=["_parsed", "is_continuous"])
+
+    if df.empty:
+        raise ValueError("No continuous contract rows in CSV")
+
     return df
 
 
@@ -230,6 +331,8 @@ def evaluate_one(
     api_url,
     df,
     symbol,
+    product,
+    contract,
     pred_len,
     lookback,
     eval_samples,
@@ -332,6 +435,8 @@ def evaluate_one(
                 )
 
                 details.append({
+                    "contract": contract,
+                    "product": product,
                     "symbol": symbol,
                     "sample": sample_no,
                     "origin_time": str(history["eob"].iloc[-1]),
@@ -367,6 +472,8 @@ def evaluate_one(
     errors = valid["abs_error"].to_numpy()
 
     summary = {
+        "contract": contract,
+        "product": product,
         "symbol": symbol,
         "eval_windows": len(origins),
         "eval_points": len(valid),
@@ -409,7 +516,8 @@ def main():
     )
     parser.add_argument(
         "--output-dir",
-        default="/app/kronos_results"
+        default=DEFAULT_OUTPUT_DIR,
+        help="容器内输出目录（挂载自宿主 /data/work/kronos/kronos_results）"
     )
     parser.add_argument(
         "--pattern",
@@ -428,7 +536,11 @@ def main():
     parser.add_argument(
         "--lookback",
         type=int,
-        default=512
+        default=DEFAULT_LOOKBACK,
+        help=(
+            f"历史窗口长度，默认且上限 {MAX_LOOKBACK}"
+            "（Kronos-base 训练上下文；超过属分布外）"
+        )
     )
     parser.add_argument(
         "--eval-samples",
@@ -442,8 +554,11 @@ def main():
     )
     parser.add_argument(
         "--api-url",
-        default="http://127.0.0.1:18000",
-        help="Kronos HTTP API base URL"
+        default=DEFAULT_API_URL,
+        help=(
+            "Kronos HTTP API base URL。容器内跑用 8000；"
+            "宿主上跑用 127.0.0.1:18000"
+        )
     )
     parser.add_argument(
         "--api-timeout",
@@ -455,8 +570,23 @@ def main():
         "--no-evaluate",
         action="store_true"
     )
+    parser.add_argument(
+        "--allow-long-lookback",
+        action="store_true",
+        help=(
+            f"解除 {MAX_LOOKBACK} 上限（不推荐；"
+            "Kronos-base 训练上下文就是这个长度，更长属分布外）"
+        )
+    )
 
     args = parser.parse_args()
+
+    if args.lookback > MAX_LOOKBACK and not args.allow_long_lookback:
+        raise ValueError(
+            f"lookback={args.lookback} 超过安全上限 {MAX_LOOKBACK}："
+            "Kronos-base 训练上下文就是 512，更长属分布外，结果不可信。"
+            "确实要试请显式加 --allow-long-lookback"
+        )
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -495,30 +625,48 @@ def main():
     print(f"Interval: {args.interval} minute(s)")
     print(f"Lookback: {args.lookback}")
     print(f"Evaluation samples: {args.eval_samples}")
+    print(f"Output dir: {args.output_dir}")
     print(f"API URL: {api_url}")
 
     all_details = []
     all_summaries = []
     success_count = 0
     fail_count = 0
+    skip_count = 0
 
-    # 避免不同 CSV 中相同 symbol 输出文件相互覆盖。
+    # 同一品种可能出现在多个 CSV 中，按 contract 去重，避免输出相互覆盖。
+    processed_contracts = set()
+
     for csv_path in files:
         try:
             data = load_csv(csv_path)
-            symbols = sorted(
-                data["symbol"].dropna().unique()
+
+            meta_df = (
+                data[["contract", "product", "exchange"]]
+                .drop_duplicates()
+                .sort_values("contract")
             )
 
             print(
                 f"\nFile: {os.path.basename(csv_path)} "
-                f"| Symbols: {len(symbols)}"
+                f"| Symbols: {len(meta_df)}"
             )
 
-            for symbol in symbols:
+            for _, meta in meta_df.iterrows():
+                contract = meta["contract"]
+                product = meta["product"]
+                exchange = meta["exchange"]
+
+                if contract in processed_contracts:
+                    skip_count += 1
+                    print(f"\n[SKIP] {contract}: 已在其他 CSV 中处理")
+                    continue
+
+                processed_contracts.add(contract)
+
                 try:
                     symbol_df = data[
-                        data["symbol"] == symbol
+                        data["contract"] == contract
                     ].copy()
 
                     symbol_df = symbol_df.sort_values(
@@ -526,7 +674,7 @@ def main():
                     ).reset_index(drop=True)
 
                     print("\n" + "-" * 50)
-                    print(f"Processing: {symbol}")
+                    print(f"Processing: {contract} (product={product.lower()})")
                     print(f"History bars: {len(symbol_df)}")
 
                     # 1. 当前最新行情预测。
@@ -539,35 +687,16 @@ def main():
                         args.api_timeout
                     )
 
-                    output_name = (
-                        safe_name(os.path.basename(csv_path))
-                        .replace(".csv", "")
-                        + "_"
-                        + safe_name(symbol)
-                        + "_prediction.csv"
-                    )
-
-                    prediction_path = os.path.join(
-                        args.output_dir,
-                        output_name
-                    )
-
-                    prediction.to_csv(
-                        prediction_path,
-                        index=True,
-                        index_label="eob"
-                    )
-
-                    print("\nPrediction:")
-                    print(prediction)
-                    print(f"Saved: {prediction_path}")
-
                     # 2. 历史准确率评估。
+                    details, summary = [], None
+
                     if not args.no_evaluate:
                         details, summary = evaluate_one(
                             api_url,
                             symbol_df,
-                            symbol,
+                            contract,
+                            product.lower(),
+                            contract,
                             args.pred_len,
                             args.lookback,
                             args.eval_samples,
@@ -579,14 +708,46 @@ def main():
 
                         if summary is not None:
                             all_summaries.append(summary)
-                            print("\nEvaluation:")
-                            print(summary)
+
+                    # 3. 写入结果：文件名用 <EXCHANGE>_<PRODUCT>，
+                    #    与 FuturesData 的 SHFE_ZN_60s.csv 同一套命名。
+                    stem = (
+                        f"{exchange}_{product}"
+                        if exchange
+                        else f"{product}"
+                    )
+
+                    output_name = f"{safe_name(stem)}_prediction.csv"
+
+                    prediction_path = os.path.join(
+                        args.output_dir,
+                        output_name
+                    )
+
+                    # 首列合约标识，与 StrategySimulator 的 contract 列对齐。
+                    prediction_out = prediction.copy()
+                    prediction_out.insert(0, "contract", contract)
+                    prediction_out.insert(1, "product", product.lower())
+
+                    prediction_out.to_csv(
+                        prediction_path,
+                        index=True,
+                        index_label="eob"
+                    )
+
+                    print("\nPrediction:")
+                    print(prediction)
+                    print(f"Saved: {prediction_path}")
+
+                    if summary is not None:
+                        print("\nEvaluation:")
+                        print(summary)
 
                     success_count += 1
 
                 except Exception as exc:
                     fail_count += 1
-                    print(f"\n[FAILED] {symbol}: {exc}")
+                    print(f"\n[FAILED] {contract}: {exc}")
                     traceback.print_exc()
 
         except Exception as exc:
@@ -632,6 +793,7 @@ def main():
     print("BATCH FINISHED")
     print("=" * 60)
     print(f"Successful symbols: {success_count}")
+    print(f"Skipped (duplicate contract): {skip_count}")
     print(f"Failed symbols/files: {fail_count}")
 
 
