@@ -20,6 +20,7 @@ LOG_DIR="/data/temp/srch_logs"
 START_DATE="${START_DATE:-2026-01-01 00:00}"
 END_DATE="${END_DATE:-2026-04-30 23:59}"
 STRIDE="${STRIDE:-1}"
+BATCH_SIZE="${BATCH_SIZE:-64}"
 SHARD="${SHARD:-1}"
 NF="${NF:-1}"
 API_URL="${API_URL:-http://127.0.0.1:18000}"
@@ -75,6 +76,7 @@ for c in "${CODES[@]}"; do
   echo "[$(date '+%F %T')] [$IDX/$MINE] ===== START $c ====="
   "$PY" predict_runner.py --contract "$c" --start "$START_DATE" --end "$END_DATE" \
       --stride "$STRIDE" --tag "$TAG" --out-dir "$OUT_ROOT" --api-url "$API_URL" \
+      --batch-size "$BATCH_SIZE" --flush-every 2000 \
       >> "$LOG_DIR/kronos_full_minute_shard${SHARD}.log" 2>&1
   rc=$?
   if [ $rc -ne 0 ]; then
