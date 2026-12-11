@@ -27,6 +27,7 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       HF_HOME: /root/.cache/huggingface
       PYTHONUNBUFFERED: "1"
+      KRONOS_MAX_BATCH: "128"
       HTTP_PROXY: "http://host.docker.internal:7890"
       HTTPS_PROXY: "http://host.docker.internal:7890"
       ALL_PROXY: "http://host.docker.internal:7890"
